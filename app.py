@@ -1,0 +1,424 @@
+"""K-pop 追星揪團站｜主題改造版（QWER 示範資料 + 刪除活動 + 免強制點地圖建立 + 功能 A）。"""
+from datetime import date, time
+import math
+import os
+from urllib.parse import quote_plus
+
+import folium
+import requests
+import streamlit as st
+from streamlit_folium import st_folium
+from streamlit_geolocation import streamlit_geolocation
+
+st.set_page_config(page_title="K-pop 追星揪團站", page_icon="🎤", layout="wide")
+
+CATEGORIES = ["團體", "專輯", "演唱會地點(限台灣)", "周邊"]
+
+# 台灣熱門 K-pop 演唱會場館座標
+VENUES = {
+    "臺北小巨蛋": [25.0512, 121.5504],
+    "林口體育館": [25.0397, 121.3879],
+    "高雄巨蛋": [22.6683, 120.3025],
+    "高雄世運主場館": [22.7031, 120.2946],
+}
+MAP_START = VENUES["臺北小巨蛋"]
+
+DEMO = [
+    {
+        "id": "K001",
+        "title": "QWER 台灣專場 BAWIGE 應援物發放＆大合照團",
+        "category": "團體",
+        "date": "2099-12-12",
+        "time": "15:30",
+        "place": "臺北小巨蛋 北廣場",
+        "address": "台北市松山區南京東路四段2號",
+        "lat": 25.0512,
+        "lng": 121.5504,
+        "capacity": 8,
+        "joined": 3,
+        "host": "Chodan粉",
+    },
+    {
+        "id": "K002",
+        "title": "QWER 迷你專輯拆專交換（Chodan / Magenta / Hina / Siyeon 小卡）",
+        "category": "專輯",
+        "date": "2099-12-13",
+        "time": "14:00",
+        "place": "五大唱片 台中三民店附近",
+        "address": "台中市北區三民路三段",
+        "lat": 24.1505,
+        "lng": 120.6845,
+        "capacity": 6,
+        "joined": 2,
+        "host": "Hina推",
+    },
+    {
+        "id": "K003",
+        "title": "QWER 高雄巨蛋演唱會散場共乘回高鐵左營站",
+        "category": "演唱會地點(限台灣)",
+        "date": "2099-12-20",
+        "time": "22:10",
+        "place": "高雄巨蛋 博愛二路出口",
+        "address": "高雄市左營區博愛二路757號",
+        "lat": 22.6683,
+        "lng": 120.3025,
+        "capacity": 2,
+        "joined": 2,
+        "host": "Siyeon控",
+    },
+    {
+        "id": "K004",
+        "title": "QWER 官方手燈電池＆應援毛巾現場面交團",
+        "category": "周邊",
+        "date": "2099-12-21",
+        "time": "13:00",
+        "place": "林口體育館 入口廣場",
+        "address": "桃園市龜山區文化一路250號",
+        "lat": 25.0397,
+        "lng": 121.3879,
+        "capacity": 5,
+        "joined": 2,
+        "host": "Magenta應援團",
+    },
+]
+
+
+def secret(name):
+    try:
+        return str(st.secrets.get(name, "")).strip()
+    except Exception:
+        return os.getenv(name, "").strip()
+
+
+URL, TOKEN = secret("GAS_WEB_APP_URL"), secret("GAS_API_TOKEN")
+if "demo_events" not in st.session_state:
+    st.session_state.demo_events = [dict(item) for item in DEMO]
+if "demo_joins" not in st.session_state:
+    st.session_state.demo_joins = [{"eventId": item["id"], "name": item["host"]} for item in DEMO]
+for key, value in {
+    "pick_lat": MAP_START[0],
+    "pick_lng": MAP_START[1],
+    "selected_label": "臺北小巨蛋（預設中心座標）",
+    "handled_click": None,
+    "map_center": MAP_START[:],
+    "map_zoom": 15,
+    "map_key_id": 0,
+    "place": "",
+    "address": "",
+    "origin_lat": None,
+    "origin_lng": None,
+}.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+
+def request_api(endpoint, token, payload):
+    response = requests.post(endpoint, json={**payload, "token": token}, timeout=20)
+    response.raise_for_status()
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise RuntimeError("GAS 回傳的不是 JSON，請檢查部署存取權與 /exec 網址") from exc
+    if data.get("status") != "ok":
+        raise RuntimeError(data.get("message", "GAS 回傳錯誤"))
+    return data
+
+
+def gas_post(payload):
+    return request_api(URL, TOKEN, payload)
+
+
+@st.cache_data(ttl=20)
+def fetch_events(endpoint, token):
+    return request_api(endpoint, token, {"action": "listEvents"}).get("events", [])
+
+
+def get_events():
+    if URL:
+        if not TOKEN:
+            raise RuntimeError("請設定 GAS_API_TOKEN")
+        return fetch_events(URL, TOKEN)
+    return st.session_state.demo_events
+
+
+def distance_km(lat1, lng1, lat2, lng2):
+    """Haversine 公式：兩點間地表直線距離，非道路里程。"""
+    earth_km = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    value = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * earth_km * math.asin(math.sqrt(value))
+
+
+def show_flash_message():
+    message = st.session_state.pop("success_message", None)
+    if message:
+        st.success(message)
+
+
+st.title("🎤 K-pop 追星揪團站")
+st.caption("專為台灣 K-pop 粉絲打造的團體應援、專輯交換、台灣演唱會場館集合與周邊面交平台。")
+st.info("目前連線：GAS 試算表雲端資料" if URL else "目前為示範資料模式（只存在目前程式執行記憶體）")
+show_flash_message()
+
+with st.sidebar:
+    st.header("我的位置與篩選")
+    mode = st.radio("選擇出發位置", ["瀏覽器目前位置", "手動輸入座標"])
+    origin_lat = origin_lng = None
+    if mode == "瀏覽器目前位置":
+        position = streamlit_geolocation()
+        if position and position.get("latitude") is not None and position.get("longitude") is not None:
+            st.session_state.origin_lat = float(position["latitude"])
+            st.session_state.origin_lng = float(position["longitude"])
+        origin_lat, origin_lng = st.session_state.origin_lat, st.session_state.origin_lng
+        if origin_lat is not None:
+            st.success("已取得目前位置（切換模式後仍保留）")
+        else:
+            st.caption("按定位按鈕並允許瀏覽器存取位置；也可改用手動輸入。")
+    else:
+        origin_lat = st.number_input("緯度", min_value=-90.0, max_value=90.0, value=25.05120, format="%.5f")
+        origin_lng = st.number_input("經度", min_value=-180.0, max_value=180.0, value=121.55040, format="%.5f")
+    category_filter = st.selectbox("活動類別", ["全部"] + CATEGORIES)
+    max_km = st.slider("距離範圍（直線）公里", 1, 400, 350)
+    include_unknown = st.checkbox("顯示無法計算距離的活動", value=True)
+    st.caption("預設距離範圍已調寬以涵蓋台灣北中南演唱會場館；出發位置不會寫入試算表。")
+
+left, right = st.columns([1.4, 1])
+with left:
+    st.header("活動清單")
+
+    # 加分題功能 A：關鍵字搜尋框 + 隱藏已額滿活動核取方塊
+    search_col, hide_col = st.columns([2, 1])
+    with search_col:
+        keyword = st.text_input(
+            "活動名稱 / 地標關鍵字搜尋",
+            placeholder="輸入 QWER、場館（如小巨蛋、高雄巨蛋）或周邊...",
+        ).strip().casefold()
+    with hide_col:
+        st.write("")
+        st.write("")
+        hide_full = st.checkbox("隱藏已額滿活動", value=False)
+
+    try:
+        events = get_events()
+    except Exception as exc:
+        st.error(f"讀取失敗：{exc}")
+        events = []
+
+    shown = []
+    for item in events:
+        lat, lng = item.get("lat"), item.get("lng")
+        try:
+            item["distance"] = (
+                distance_km(origin_lat, origin_lng, float(lat), float(lng))
+                if origin_lat is not None and origin_lng is not None and lat is not None and lng is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            item["distance"] = None
+
+        if category_filter != "全部" and item.get("category") != category_filter:
+            continue
+
+        joined_num = int(item.get("joined", 0))
+        capacity_num = int(item.get("capacity", 0))
+        if hide_full and capacity_num > 0 and joined_num >= capacity_num:
+            continue
+
+        if keyword:
+            searchable = " ".join(
+                str(item.get(field, "")) for field in ("title", "place", "address", "category", "host")
+            ).casefold()
+            if keyword not in searchable:
+                continue
+
+        if item["distance"] is None:
+            if include_unknown:
+                shown.append(item)
+        elif item["distance"] <= max_km:
+            shown.append(item)
+
+    shown.sort(key=lambda item: item["distance"] if item["distance"] is not None else math.inf)
+    if not shown:
+        st.info("目前範圍內沒有符合條件的 K-pop 揪團活動。")
+
+    for item in shown:
+        with st.container(border=True):
+            joined_num = int(item.get("joined", 0))
+            capacity_num = int(item.get("capacity", 0))
+            is_full = capacity_num > 0 and joined_num >= capacity_num
+
+            title_text = item.get("title", "未命名活動")
+            st.subheader(f"{title_text} {'（已額滿）' if is_full else ''}")
+            st.write(f"🏷️ **{item.get('category', '')}**｜📅 {item.get('date', '')} {item.get('time', '')}")
+            st.write(f"📍 {item.get('place', '')}｜{item.get('address', '')}")
+            st.write(f"主揪：{item.get('host', '')} 名額：{joined_num} / {capacity_num}")
+            dist = item.get("distance")
+            st.metric("直線距離", f"{dist:.1f} 公里" if dist is not None else "尚無座標或尚未定位")
+            destination = (
+                f"{item.get('lat')},{item.get('lng')}"
+                if item.get("lat") is not None
+                else item.get("address", "")
+            )
+            if origin_lat is not None:
+                url = (
+                    f"https://www.google.com/maps/dir/?api=1"
+                    f"&origin={quote_plus(f'{origin_lat},{origin_lng}')}"
+                    f"&destination={quote_plus(str(destination))}"
+                )
+            else:
+                url = f"https://www.google.com/maps/search/?api=1&query={quote_plus(str(destination))}"
+
+            btn_col1, btn_col2 = st.columns([2, 1])
+            with btn_col1:
+                st.link_button("開啟 Google Maps 導航（網址連結）", url, use_container_width=True)
+            with btn_col2:
+                if st.button("🗑️ 刪除活動", key=f"del_{item.get('id')}", use_container_width=True):
+                    try:
+                        if URL:
+                            gas_post({"action": "deleteEvent", "eventId": item["id"]})
+                            fetch_events.clear()
+                        else:
+                            st.session_state.demo_events = [
+                                row for row in st.session_state.demo_events if row["id"] != item["id"]
+                            ]
+                            st.session_state.demo_joins = [
+                                row for row in st.session_state.demo_joins if row["eventId"] != item["id"]
+                            ]
+                        st.session_state.success_message = f"已刪除活動：{title_text}"
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"刪除失敗：{exc}")
+
+            with st.form(f"join_{item.get('id')}"):
+                name = st.text_input("報名暱稱", key=f"name_{item.get('id')}", disabled=is_full)
+                join = st.form_submit_button("已額滿" if is_full else "立即報名", disabled=is_full)
+            if join:
+                try:
+                    if URL:
+                        gas_post({"action": "joinEvent", "eventId": item["id"], "name": name})
+                        fetch_events.clear()
+                    else:
+                        target = next(row for row in st.session_state.demo_events if row["id"] == item["id"])
+                        if not name.strip():
+                            raise ValueError("請填報名暱稱")
+                        already_joined = any(
+                            row["eventId"] == item["id"] and row["name"].casefold() == name.strip().casefold()
+                            for row in st.session_state.demo_joins
+                        )
+                        if already_joined:
+                            raise ValueError("這個暱稱已報名（主揪也已占用一個名額）")
+                        if target["joined"] >= target["capacity"]:
+                            raise ValueError("活動已額滿")
+                        target["joined"] += 1
+                        st.session_state.demo_joins.append({"eventId": item["id"], "name": name.strip()})
+                    st.session_state.success_message = "報名完成！"
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+
+with right:
+    st.header("在地圖選台灣活動地點")
+    st.caption("免手動點圖也能直接建立（自動帶入目前場館座標）；點下方場館按鈕或直接點擊地圖可更新座標。")
+
+    v_cols = st.columns(len(VENUES))
+    for idx, (venue_name, coords) in enumerate(VENUES.items()):
+        if v_cols[idx].button(venue_name, use_container_width=True):
+            st.session_state.map_center = coords[:]
+            st.session_state.pick_lat, st.session_state.pick_lng = coords[0], coords[1]
+            st.session_state.selected_label = f"{venue_name}（快速按鈕帶入）"
+            st.session_state.map_zoom = 16
+            st.session_state.map_key_id += 1
+            st.rerun()
+
+    map_obj = folium.Map(
+        location=st.session_state.map_center,
+        zoom_start=st.session_state.map_zoom,
+        tiles="OpenStreetMap",
+        control_scale=True,
+    )
+    selected = [float(st.session_state.pick_lat), float(st.session_state.pick_lng)]
+    folium.Marker(selected, tooltip=f"集合地點：{st.session_state.selected_label}").add_to(map_obj)
+    map_key = f"place_picker_{st.session_state.map_key_id}"
+    result = st_folium(
+        map_obj,
+        height=330,
+        width=None,
+        key=map_key,
+        returned_objects=["last_clicked", "bounds", "zoom"],
+    )
+    if result:
+        bounds = result.get("bounds") or {}
+        southwest, northeast = bounds.get("_southWest"), bounds.get("_northEast")
+        if southwest and northeast:
+            try:
+                st.session_state.map_center = [
+                    (float(southwest["lat"]) + float(northeast["lat"])) / 2,
+                    (float(southwest["lng"]) + float(northeast["lng"])) / 2,
+                ]
+            except (KeyError, TypeError, ValueError):
+                pass
+        zoom = result.get("zoom")
+        if isinstance(zoom, (int, float)):
+            st.session_state.map_zoom = int(zoom)
+        click = result.get("last_clicked")
+        if click and click.get("lat") is not None and click.get("lng") is not None:
+            new_click = (round(float(click["lat"]), 7), round(float(click["lng"]), 7))
+            if new_click != st.session_state.handled_click:
+                st.session_state.handled_click = new_click
+                st.session_state.pick_lat, st.session_state.pick_lng = new_click
+                st.session_state.selected_label = "地圖手動點選位置"
+                st.rerun()
+
+    st.info(
+        f"📍 目前套用座標（{st.session_state.selected_label}）："
+        f"`{st.session_state.pick_lat:.5f}, {st.session_state.pick_lng:.5f}`（可直接建立，或點擊地圖微調）"
+    )
+
+    with st.form("create_event"):
+        title = st.text_input("活動名稱", placeholder="例：QWER 演唱會應援物發放、小卡交換團")
+        category = st.selectbox("類別", CATEGORIES)
+        event_date = st.date_input("日期", value=date.today())
+        event_time = st.time_input("時間", value=time(18, 0))
+        place = st.text_input("場館 / 地標名稱", key="place", placeholder="例：臺北小巨蛋 北廣場、高雄巨蛋")
+        address = st.text_input("台灣地址或集合補充說明", key="address", placeholder="例：台北市松山區南京東路四段2號（限台灣地點）")
+        host = st.text_input("主揪暱稱")
+        capacity = st.number_input("名額（含主揪）", min_value=2, max_value=30, value=5)
+        submit = st.form_submit_button("建立揪團活動", type="primary")
+    if submit:
+        if not all([title.strip(), place.strip(), address.strip(), host.strip()]):
+            st.warning("請填活動名稱、場館/地標、地址和主揪暱稱")
+        else:
+            payload = {
+                "action": "createEvent",
+                "title": title.strip(),
+                "category": category,
+                "date": event_date.isoformat(),
+                "time": event_time.strftime("%H:%M"),
+                "place": place.strip(),
+                "address": address.strip(),
+                "capacity": int(capacity),
+                "host": host.strip(),
+                "lat": st.session_state.pick_lat,
+                "lng": st.session_state.pick_lng,
+            }
+            try:
+                if URL:
+                    gas_post(payload)
+                    fetch_events.clear()
+                else:
+                    event_id = f"K{len(st.session_state.demo_events) + 1:03}"
+                    st.session_state.demo_events.append({**payload, "id": event_id, "joined": 1})
+                    st.session_state.demo_joins.append({"eventId": event_id, "name": host.strip()})
+                st.session_state.handled_click = None
+                st.session_state.map_key_id += 1
+                st.session_state.success_message = (
+                    f"K-pop 揪團已建立！（寫入座標：{st.session_state.pick_lat:.5f}, {st.session_state.pick_lng:.5f}）"
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"建立失敗：{exc}")
+
+st.divider()
+st.caption("距離為球面直線距離，非大眾運輸或步行路程。地圖點位座標僅限台灣活動使用；使用者目前位置不會寫入試算表。")
