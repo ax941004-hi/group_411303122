@@ -1,4 +1,4 @@
-"""K-pop 追星揪團站｜主題改造版（QWER 示範資料 + 刪除活動 + 免強制點地圖建立 + 功能 A）。"""
+"""K-pop 追星揪團站｜主題改造版（QWER 示範資料 + 刪除活動 + 地圖選點防呆 + 功能 A）。"""
 from datetime import date, time
 import math
 import os
@@ -96,9 +96,10 @@ if "demo_events" not in st.session_state:
 if "demo_joins" not in st.session_state:
     st.session_state.demo_joins = [{"eventId": item["id"], "name": item["host"]} for item in DEMO]
 for key, value in {
+    "picked": False,
     "pick_lat": MAP_START[0],
     "pick_lng": MAP_START[1],
-    "selected_label": "臺北小巨蛋（預設中心座標）",
+    "selected_label": "",
     "handled_click": None,
     "map_center": MAP_START[:],
     "map_zoom": 15,
@@ -320,14 +321,15 @@ with left:
 
 with right:
     st.header("在地圖選台灣活動地點")
-    st.caption("免手動點圖也能直接建立（自動帶入目前場館座標）；點下方場館按鈕或直接點擊地圖可更新座標。")
+    st.caption("請先點擊地圖選取集合位置（或點選上方場館按鈕帶入座標），再建立揪團活動。")
 
     v_cols = st.columns(len(VENUES))
     for idx, (venue_name, coords) in enumerate(VENUES.items()):
         if v_cols[idx].button(venue_name, use_container_width=True):
             st.session_state.map_center = coords[:]
             st.session_state.pick_lat, st.session_state.pick_lng = coords[0], coords[1]
-            st.session_state.selected_label = f"{venue_name}（快速按鈕帶入）"
+            st.session_state.selected_label = f"{venue_name}（快速按鈕）"
+            st.session_state.picked = True
             st.session_state.map_zoom = 16
             st.session_state.map_key_id += 1
             st.rerun()
@@ -338,8 +340,9 @@ with right:
         tiles="OpenStreetMap",
         control_scale=True,
     )
-    selected = [float(st.session_state.pick_lat), float(st.session_state.pick_lng)]
-    folium.Marker(selected, tooltip=f"集合地點：{st.session_state.selected_label}").add_to(map_obj)
+    if st.session_state.picked:
+        selected = [float(st.session_state.pick_lat), float(st.session_state.pick_lng)]
+        folium.Marker(selected, tooltip=f"集合地點：{st.session_state.selected_label}").add_to(map_obj)
     map_key = f"place_picker_{st.session_state.map_key_id}"
     result = st_folium(
         map_obj,
@@ -368,13 +371,17 @@ with right:
             if new_click != st.session_state.handled_click:
                 st.session_state.handled_click = new_click
                 st.session_state.pick_lat, st.session_state.pick_lng = new_click
-                st.session_state.selected_label = "地圖手動點選位置"
+                st.session_state.selected_label = "地圖點選位置"
+                st.session_state.picked = True
                 st.rerun()
 
-    st.info(
-        f"📍 目前套用座標（{st.session_state.selected_label}）："
-        f"`{st.session_state.pick_lat:.5f}, {st.session_state.pick_lng:.5f}`（可直接建立，或點擊地圖微調）"
-    )
+    if st.session_state.picked:
+        st.success(
+            f"📍 已選取位置（{st.session_state.selected_label}）："
+            f"`{st.session_state.pick_lat:.5f}, {st.session_state.pick_lng:.5f}`"
+        )
+    else:
+        st.warning("尚未選取位置：請先在地圖上點選位置（或點上方場館按鈕），再建立活動。")
 
     with st.form("create_event"):
         title = st.text_input("活動名稱", placeholder="例：QWER 演唱會應援物發放、小卡交換團")
@@ -387,7 +394,9 @@ with right:
         capacity = st.number_input("名額（含主揪）", min_value=2, max_value=30, value=5)
         submit = st.form_submit_button("建立揪團活動", type="primary")
     if submit:
-        if not all([title.strip(), place.strip(), address.strip(), host.strip()]):
+        if not st.session_state.picked:
+            st.warning("請先在地圖上點選位置，再建立活動。")
+        elif not all([title.strip(), place.strip(), address.strip(), host.strip()]):
             st.warning("請填活動名稱、場館/地標、地址和主揪暱稱")
         else:
             payload = {
@@ -411,11 +420,11 @@ with right:
                     event_id = f"K{len(st.session_state.demo_events) + 1:03}"
                     st.session_state.demo_events.append({**payload, "id": event_id, "joined": 1})
                     st.session_state.demo_joins.append({"eventId": event_id, "name": host.strip()})
+                st.session_state.picked = False
+                st.session_state.selected_label = ""
                 st.session_state.handled_click = None
                 st.session_state.map_key_id += 1
-                st.session_state.success_message = (
-                    f"K-pop 揪團已建立！（寫入座標：{st.session_state.pick_lat:.5f}, {st.session_state.pick_lng:.5f}）"
-                )
+                st.session_state.success_message = "K-pop 揪團已建立！"
                 st.rerun()
             except Exception as exc:
                 st.error(f"建立失敗：{exc}")
