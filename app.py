@@ -1,4 +1,4 @@
-"""K-pop 追星揪團站｜主題改造版（QWER 示範資料 + 刪除活動 + 地圖選點防呆 + 功能 A）。"""
+"""K-pop 追星揪團站｜主題改造版（QWER 示範資料 + 刪除活動 + 地圖選點防呆 + 關鍵字/額滿過濾）。"""
 from datetime import date, time
 import math
 import os
@@ -189,7 +189,7 @@ left, right = st.columns([1.4, 1])
 with left:
     st.header("活動清單")
 
-    # 加分題功能 A：關鍵字搜尋框 + 隱藏已額滿活動核取方塊
+    # 關鍵字搜尋框 + 隱藏已額滿活動核取方塊
     search_col, hide_col = st.columns([2, 1])
     with search_col:
         keyword = st.text_input(
@@ -326,10 +326,12 @@ with right:
     v_cols = st.columns(len(VENUES))
     for idx, (venue_name, coords) in enumerate(VENUES.items()):
         if v_cols[idx].button(venue_name, use_container_width=True):
-            st.session_state.map_center = coords[:]
-            st.session_state.pick_lat, st.session_state.pick_lng = coords[0], coords[1]
+            st.session_state.map_center = [float(coords[0]), float(coords[1])]
+            st.session_state.pick_lat = float(coords[0])
+            st.session_state.pick_lng = float(coords[1])
             st.session_state.selected_label = f"{venue_name}（快速按鈕）"
             st.session_state.picked = True
+            st.session_state.handled_click = None
             st.session_state.map_zoom = 16
             st.session_state.map_key_id += 1
             st.rerun()
@@ -343,37 +345,34 @@ with right:
     if st.session_state.picked:
         selected = [float(st.session_state.pick_lat), float(st.session_state.pick_lng)]
         folium.Marker(selected, tooltip=f"集合地點：{st.session_state.selected_label}").add_to(map_obj)
-    map_key = f"place_picker_{st.session_state.map_key_id}"
+
     result = st_folium(
         map_obj,
         height=330,
         width=None,
-        key=map_key,
-        returned_objects=["last_clicked", "bounds", "zoom"],
+        key=f"place_picker_{st.session_state.map_key_id}",
+        returned_objects=["last_clicked"],
     )
-    if result:
-        bounds = result.get("bounds") or {}
-        southwest, northeast = bounds.get("_southWest"), bounds.get("_northEast")
-        if southwest and northeast:
-            try:
-                st.session_state.map_center = [
-                    (float(southwest["lat"]) + float(northeast["lat"])) / 2,
-                    (float(southwest["lng"]) + float(northeast["lng"])) / 2,
-                ]
-            except (KeyError, TypeError, ValueError):
-                pass
-        zoom = result.get("zoom")
-        if isinstance(zoom, (int, float)):
-            st.session_state.map_zoom = int(zoom)
-        click = result.get("last_clicked")
-        if click and click.get("lat") is not None and click.get("lng") is not None:
-            new_click = (round(float(click["lat"]), 7), round(float(click["lng"]), 7))
-            if new_click != st.session_state.handled_click:
-                st.session_state.handled_click = new_click
-                st.session_state.pick_lat, st.session_state.pick_lng = new_click
-                st.session_state.selected_label = "地圖點選位置"
-                st.session_state.picked = True
-                st.rerun()
+
+    click = (result or {}).get("last_clicked")
+    if click and click.get("lat") is not None and click.get("lng") is not None:
+        clicked_lat = round(float(click["lat"]), 7)
+        clicked_lng = round(float(click["lng"]), 7)
+        new_click = (clicked_lat, clicked_lng)
+        current_picked = (
+            round(float(st.session_state.pick_lat), 7),
+            round(float(st.session_state.pick_lng), 7),
+        )
+        if new_click != st.session_state.handled_click and (
+            not st.session_state.picked or new_click != current_picked
+        ):
+            st.session_state.handled_click = new_click
+            st.session_state.pick_lat = clicked_lat
+            st.session_state.pick_lng = clicked_lng
+            st.session_state.selected_label = "地圖點選位置"
+            st.session_state.picked = True
+            st.session_state.map_key_id += 1
+            st.rerun()
 
     if st.session_state.picked:
         st.success(
